@@ -25,21 +25,20 @@ Each experiment runs on a single GPU for a **fixed time budget of 5 minutes**. L
 
 **What you CANNOT do:**
 - Modify `prepare.py`. It is read-only.
-- Add dependencies outside `pyproject.toml`.
-- Modify the evaluation harness. The `evaluate_fmeasure` function is ground truth.
 
-**The Goal:**
-Get the lowest `val_bpb`. 
-*Note:* The framework prints `val_bpb:` but inside `train.py` this is mathematically evaluating `1.0 - F_measure`. So minimizing `val_bpb` maximizes the F_measure (IoU/Precision/Recall metric for the text masks).
-Your task is to reach the best text semantic segmentation accuracy.
+Your task is to optimize a PyTorch End-to-End OCR model specifically for TRADITIONAL VERTICAL MONGOLIAN ARCHIVES.
 
-Since time budget is fixed, consider:
-- Mongolian text is typically vertical and very long. Asymmetric convolutions `(N x 1)` or `(1 x N)` might be much faster and better than `(3 x 3)`.
-- The dataset has noisy background. Attention mechanisms might help.
-- Do not let VRAM blow up dramatically.
+### Goal
+Minimize the `val_bpb` (which is evaluated as `1.0 - F_Measure + 1.0 - Word_Accuracy`).
+This forces you to maximize both the detection precision/recall and the sequence recognition exact match rate.
 
-**Simplicity criterion**: 
-Keep the model elegant. Deleting complex code for the same F-measure is a huge win.
+### Domain Specific Guidelines
+The dataset contains **vertically stacked, connected characters** (top-to-bottom) on noisy degraded backgrounds. 
+1. **Vertical Feature Extraction**: The baseline extracts `(32, 8)` vertical RoIs and uses the Height `H` as the sequence axis for the RNN. Do not accidentally flip this to `W` unless you are changing the underlying architecture to use rotated images!
+2. **Deformable & Asymmetric Convolutions**: Traditional Mongolian has extreme aspect ratios (long and thin). Explore `1x7` or `7x1` convolutions, or insert Deformable Convolutions (if computationally feasible) to capture the long strokes.
+3. **Spatial Transformer Networks (STN)**: Consider inserting an STN before the `roi_pool` to rectify curved vertical archive lines.
+4. **Attention Mechanisms**: You are encouraged to insert `Triplet Attention` or `Bi-Track Attention` to balance height-channel dependencies before the sequence decoder.
+5. **Time Budget**: You ONLY have 300 seconds per generation. If you introduce a heavy Transformer, you MUST aggressively downsample beforehand, otherwise you will hit the time limit and fail.
 
 ## The experiment loop
 

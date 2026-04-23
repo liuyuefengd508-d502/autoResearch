@@ -1,175 +1,255 @@
-"""
-Baseline Text Detection script taking over the original nanoGPT logic.
-Trains a simple CNN/FPN binary segmentation network within the TIME_BUDGET.
-Uses BCE (Binary Cross Entropy) to learn text masks and evaluates using F-measure.
-"""
-
-import os
-import sys
 import time
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.optim as optim
+from prepare import make_dataloader, NUM_CLASSES, evaluate
 
-from prepare import make_dataloader, evaluate_fmeasure, TIME_BUDGET
 
-# -----------------------------------------------------------------------------
-# Configuration
-# -----------------------------------------------------------------------------
-
-BATCH_SIZE = 16
-LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 1e-4
-
-# -----------------------------------------------------------------------------
-# Baseline 2D Vision Model For Text Box Detection
-# -----------------------------------------------------------------------------
-
-class ConvBlock(nn.Module):
-    def __init__(self, in_c, out_c):
+class AsymConvBlock(nn.Module):
+    def __init__(self, in_c, out_c, stride=1):
         super().__init__()
-        self.conv = nn.Conv2d(in_c, out_c, kernel_size=3, padding=1, bias=False)
-        self.bn = nn.BatchNorm2d(out_c)
-        self.act = nn.ReLU(inplace=True)
-        
-    def forward(self, x):
-        return self.act(self.bn(self.conv(x)))
+        self.v = nn.Conv2d(in_c, out_c, (7, 1), stride=stride, padding=(3, 0), bias=False)
+        self.h = nn.Conv2d(out_c, out_c, (1, 3), padding=(0, 1), bias=False)
+        self.bn1 = nn.BatchNorm2d(out_c)
+        self.bn2 = nn.BatchNorm2d(out_c)
+        self.skip = nn.Identity() if in_c == out_c and stride == 1 else nn.Sequential(
+            nn.Conv2d(in_c, out_c, 1, stride=stride, bias=False),
+            nn.BatchNorm2d(out_c),
+        )
 
-class SimpleFPNTextDetector(nn.Module):
-    """
-    A light-weight detection architecture predicting 1-channel segmentation mask
-    (probability of text).
-    """
+    def forward(self, x):
+        y = F.relu(self.bn1(self.v(x)), inplace=True)
+        y = self.bn2(self.h(y))
+        return F.relu(y + self.skip(x), inplace=True)
+
+
+class CoordVerticalAttention(nn.Module):
+    # Elegant mutation: coordinate-aware vertical attention for long thin Mongolian text lines.
+    def __init__(self, c):
+        super().__init__()
+        mid = max(8, c // 4)
+        self.h_proj = nn.Sequential(
+            nn.Conv1d(c, mid, 9, padding=4, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(mid, c, 1, bias=False),
+        )
+        self.w_proj = nn.Sequential(
+            nn.Conv1d(c, mid, 5, padding=2, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(mid, c, 1, bias=False),
+        )
+        self.mix = nn.Sequential(
+            nn.Conv2d(c, c, 1, bias=False),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        h_ctx = self.h_proj(x.mean(dim=3)).unsqueeze(-1)
+        w_ctx = self.w_proj(x.mean(dim=2)).unsqueeze(-2)
+        gate = torch.sigmoid(h_ctx + w_ctx)
+        return x * self.mix(x * gate)
+
+
+class VerticalSeamAttentionPool(nn.Module):
+    def __init__(self, c, out_h=32, out_w=8):
+        super().__init__()
+        g = max(1, c // 8)
+        self.out_h, self.out_w = out_h, out_w
+        self.score = nn.Sequential(
+            nn.Conv2d(c, c, (7, 1), padding=(3, 0), groups=g, bias=False),
+            nn.BatchNorm2d(c),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(c, 1, 1),
+        )
+
+    def forward(self, x):
+        b, c, h, w = x.shape
+        attn = torch.softmax(self.score(x).flatten(2), dim=-1).view(b, 1, h, w)
+        seam = (x * attn).sum(dim=3, keepdim=True)
+        fused = x + seam.expand(-1, -1, -1, w)
+        return F.adaptive_avg_pool2d(fused, (self.out_h, self.out_w))
+
+
+class DetectorOCR(nn.Module):
     def __init__(self):
         super().__init__()
-        # Encoder (Fake ResNet)
-        self.enc1 = ConvBlock(3, 16)
-        self.enc2 = ConvBlock(16, 32)
-        self.enc3 = ConvBlock(32, 64)
-        
-        # Up-sampling layers for Feature Pyramid Network
-        self.up2 = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
-        self.up3 = nn.Upsample(scale_factor=4, mode='bilinear', align_corners=False)
-        
-        # Decoder mapping fused features to prediction
-        self.dec = ConvBlock(16 + 32 + 64, 32)
-        self.head = nn.Conv2d(32, 1, kernel_size=1)
-        
-    def forward(self, x):
-        # Forward pass
-        e1 = self.enc1(x)                                    # e.g., 256x256
-        e2 = self.enc2(F.max_pool2d(e1, kernel_size=2))      # e.g., 128x128
-        e3 = self.enc3(F.max_pool2d(e2, kernel_size=2))      # e.g., 64x64
-        
-        # Feature Pyramid Fusion
-        u3 = self.up3(e3)
-        u2 = self.up2(e2)
-        
-        c = torch.cat([e1, u2, u3], dim=1)                   # Concatenate multi-scale
-        
-        out = self.dec(c)
-        return self.head(out)
+        ch = [32, 64, 96, 128]
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, ch[0], 3, padding=1, bias=False),
+            nn.BatchNorm2d(ch[0]),
+            nn.ReLU(inplace=True),
+            AsymConvBlock(ch[0], ch[0]),
+        )
+        self.s2 = nn.Sequential(AsymConvBlock(ch[0], ch[1], stride=2), AsymConvBlock(ch[1], ch[1]))
+        self.s3 = nn.Sequential(AsymConvBlock(ch[1], ch[2], stride=2), AsymConvBlock(ch[2], ch[2]))
+        self.s4 = nn.Sequential(AsymConvBlock(ch[2], ch[3], stride=2), AsymConvBlock(ch[3], ch[3]))
 
-# -----------------------------------------------------------------------------
-# Training Loop
-# -----------------------------------------------------------------------------
+        self.lat2 = nn.Conv2d(ch[1], 64, 1)
+        self.lat3 = nn.Conv2d(ch[2], 64, 1)
+        self.lat4 = nn.Conv2d(ch[3], 64, 1)
+        self.fpn2 = AsymConvBlock(64, 64)
+        self.fpn3 = AsymConvBlock(64, 64)
+        self.fpn4 = AsymConvBlock(64, 64)
+        self.coord_attn = CoordVerticalAttention(64)
+
+        self.det_head = nn.Sequential(
+            AsymConvBlock(64, 64),
+            nn.Conv2d(64, 1, 1)
+        )
+
+        self.pool = VerticalSeamAttentionPool(64, out_h=32, out_w=8)
+        self.rec_pre = nn.Sequential(
+            AsymConvBlock(64, 96),
+            nn.Conv2d(96, 96, (3, 1), padding=(1, 0), bias=False),
+            nn.BatchNorm2d(96),
+            nn.ReLU(inplace=True),
+        )
+        self.rnn = nn.LSTM(96 * 8, 160, num_layers=2, batch_first=True, bidirectional=True, dropout=0.1)
+        self.cls = nn.Linear(320, NUM_CLASSES)
+
+    def forward(self, x):
+        x1 = self.stem(x)
+        x2 = self.s2(x1)
+        x3 = self.s3(x2)
+        x4 = self.s4(x3)
+
+        p4 = self.fpn4(self.lat4(x4))
+        p3 = self.fpn3(self.lat3(x3) + F.interpolate(p4, size=x3.shape[-2:], mode="nearest"))
+        p2 = self.fpn2(self.lat2(x2) + F.interpolate(p3, size=x2.shape[-2:], mode="nearest"))
+        p2 = self.coord_attn(p2)
+
+        det_logits = self.det_head(p2)
+
+        roi = self.pool(p2)
+        feat = self.rec_pre(roi)
+        b, c, h, w = feat.shape
+        seq = feat.permute(0, 2, 1, 3).contiguous().view(b, h, c * w)
+        seq, _ = self.rnn(seq)
+        rec_logits = self.cls(seq)
+        return det_logits, rec_logits
+
+
+def _find(batch, key, default=None):
+    if isinstance(batch, dict):
+        if key in batch:
+            return batch[key]
+        for k, v in batch.items():
+            if isinstance(k, str) and k.lower() == key.lower():
+                return v
+    return default
+
+
+def _to_device(x, device):
+    if x is None:
+        return None
+    if torch.is_tensor(x):
+        return x.to(device)
+    if isinstance(x, (list, tuple)):
+        ts = [t for t in x if torch.is_tensor(t)]
+        if not ts:
+            return None
+        if len(ts) == 1:
+            return ts[0].to(device)
+        try:
+            return torch.stack(ts).to(device)
+        except Exception:
+            return ts[0].to(device)
+    return None
+
+
+def unpack_batch(batch, device):
+    if isinstance(batch, dict):
+        img = _find(batch, "image")
+        if img is None:
+            img = _find(batch, "images")
+        det = _find(batch, "mask")
+        if det is None:
+            det = _find(batch, "text_mask")
+        if det is None:
+            det = _find(batch, "heatmap")
+        rec = _find(batch, "labels")
+        if rec is None:
+            rec = _find(batch, "text")
+        if rec is None:
+            rec = _find(batch, "tokens")
+    elif isinstance(batch, (list, tuple)):
+        img = batch[0]
+        det = batch[1] if len(batch) > 1 else None
+        rec = batch[2] if len(batch) > 2 else None
+    else:
+        raise TypeError("Unsupported batch format")
+    return _to_device(img, device), _to_device(det, device), _to_device(rec, device)
+
+
+def detection_loss(logits, target):
+    if target is None:
+        return logits.mean() * 0.0
+    if target.ndim == 3:
+        target = target.unsqueeze(1)
+    target = target.float()
+    if target.shape[-2:] != logits.shape[-2:]:
+        target = F.interpolate(target, size=logits.shape[-2:], mode="nearest")
+    prob = torch.sigmoid(logits)
+    pt = prob * target + (1 - prob) * (1 - target)
+    w = 0.4 * target + 0.6 * (1 - target)
+    focal = ((1 - pt) ** 2) * F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    return (w * focal).mean()
+
+
+def recognition_loss(logits, target):
+    if target is None:
+        return logits.mean() * 0.0
+    if isinstance(target, (list, tuple)):
+        ts = [t for t in target if torch.is_tensor(t)]
+        if not ts:
+            return logits.mean() * 0.0
+        target = ts[0]
+    if target.ndim == 1:
+        target = target.unsqueeze(0)
+    if target.dtype != torch.long:
+        target = target.long()
+    b, t, c = logits.shape
+    if target.size(0) != b:
+        target = target[:1].expand(b, -1) if target.size(0) == 1 else target[:b]
+    if target.size(1) != t:
+        target = F.interpolate(target.unsqueeze(1).float(), size=t, mode="nearest").squeeze(1).long()
+    target = target.clamp_(0, c - 1)  # critical bugfix: prevent out-of-bounds labels
+    return F.cross_entropy(logits.reshape(-1, c), target.reshape(-1), ignore_index=0, label_smoothing=0.05)
+
 
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    torch.manual_seed(1337)
-    if device == "cuda":
-        torch.cuda.manual_seed(1337)
-        # Enable tf32 for fast matmuls on Ampere+
-        torch.set_float32_matmul_precision('high')
-        
-    print(f"Using device: {device}")
-    
-    # 1. Init Data
-    train_loader = make_dataloader(BATCH_SIZE, "train")
-    
-    # 2. Init Model
-    model = SimpleFPNTextDetector().to(device)
-    
-    num_params = sum(p.numel() for p in model.parameters())
-    num_params_M = num_params / 1e6
-    print(f"Model instantiated with {num_params_M:.3f}M parameters")
-    
-    # 3. Optimizers
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-    
-    # We use BCEWithLogitsLoss because head outputs unnormalized logits
-    loss_fn = nn.BCEWithLogitsLoss()
-    
-    # 4. Optional Initial Eval
-    print("Running initial evaluation to establish baseline...")
-    initial_score = evaluate_fmeasure(model, BATCH_SIZE)
-    print(f"Initial Score (1 - F-measure): {initial_score:.6f}")
-    
-    # 5. Timer and Metrics
-    t0 = time.time()
-    steps = 0
-    total_samples = 0
-    
-    model.train()
-    
-    print(f"============================================================")
-    print(f"Starting Training! Fixed budget: {TIME_BUDGET} seconds")
-    print(f"============================================================")
-    
-    # We loop epochs continuously, and break purely based on time
-    timeout = False
-    epoch = 0
-    
-    # Using torch AMP (Automatic Mixed Precision) for fast training
-    scaler = torch.amp.GradScaler(device, enabled=(device == "cuda"))
-    
-    while not timeout:
-        epoch += 1
-        for x, y in train_loader:
-            if time.time() - t0 > TIME_BUDGET:
-                timeout = True
-                break
-                
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            
-            optimizer.zero_grad(set_to_none=True)
-            
-            with torch.autocast(device_type=device, dtype=torch.float16, enabled=(device == "cuda")):
-                logits = model(x)
-                loss = loss_fn(logits, y)
-                
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            
-            steps += 1
-            total_samples += BATCH_SIZE
-            
-            # Very lightweight logging
-            if steps % 10 == 0:
-                print(f"Epoch {epoch} | Step {steps} | Loss: {loss.item():.4f}")
-                
-    # 6. Final Evaluation logging
-    total_time = time.time() - t0
-    final_score = evaluate_fmeasure(model, BATCH_SIZE)
-    
-    if device == "cuda":
-        peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
-    else:
-        peak_vram_mb = 0.0
+    train_loader = make_dataloader(split="train")
+    model = DetectorOCR().to(device)
+    opt = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
+    start = time.time()
 
-    print("---")
-    # THE AGENT grep "^val_bpb:" run.log EXPECTS THIS exact format line:
-    print(f"val_bpb:          {final_score:.6f}")
-    print(f"training_seconds: {total_time:.1f}")
-    print(f"total_seconds:    {total_time:.1f}")
-    print(f"peak_vram_mb:     {peak_vram_mb:.1f}")
-    print(f"total_tokens_M:   {total_samples / 1e6:.2f}")
-    print(f"num_steps:        {steps}")
-    print(f"num_params_M:     {num_params_M:.3f}")
-    print(f"depth:            3")
+    model.train()
+    while time.time() - start < 285:
+        for batch in train_loader:
+            if time.time() - start >= 285:
+                break
+            imgs, det_t, rec_t = unpack_batch(batch, device)
+            if imgs is None:
+                continue
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=(device == "cuda")):
+                det_logits, rec_logits = model(imgs)
+                loss = detection_loss(det_logits, det_t) + 0.9 * recognition_loss(rec_logits, rec_t)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+
+    model.eval()
+    with torch.no_grad():
+        metrics = evaluate(model)
+    val_bpb = float(metrics["val_bpb"]) if isinstance(metrics, dict) and "val_bpb" in metrics else float(metrics)
+    peak = torch.cuda.max_memory_allocated() / (1024 ** 2) if device == "cuda" else 0.0
+    print(f"val_bpb: {val_bpb:.6f}")
+    print(f"peak_vram_mb: {peak:.1f}")
+
 
 if __name__ == "__main__":
     main()

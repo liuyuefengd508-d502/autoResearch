@@ -1,0 +1,1671 @@
+import time
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from prepare import make_dataloader, NUM_CLASSES, evaluate
+
+
+class AsymConvBlock(nn.Module):
+    def __init__(self, in_c, out_c):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_c, out_c, kernel_size=(7, 1), padding=(3, 0), bias=False)
+        self.bn1 = nn.BatchNorm2d(out_c)
+        self.conv2 = nn.Conv2d(out_c, out_c, kernel_size=(1, 3), padding=(0, 1), bias=False)
+        self.bn2 = nn.BatchNorm2d(out_c)
+        self.relu = nn.ReLU(inplace=True)
+
+        self.skip = None
+        if in_c != out_c:
+            self.skip = nn.Sequential(
+                nn.Conv2d(in_c, out_c, kernel_size=1, bias=False),
+                nn.BatchNorm2d(out_c),
+            )
+
+    def forward(self, x):
+        identity = x if self.skip is None else self.skip(x)
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = self.relu(out + identity)
+        return out
+
+
+class HeightAwareStripPooling(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 8)
+        self.width_attn = nn.Sequential(
+            nn.Conv2d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, kernel_size=1, bias=True),
+        )
+        self.mix_gate = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, feats):
+        max_strip = feats.amax(dim=3)
+        attn_logits = self.width_attn(feats)
+        attn = torch.softmax(attn_logits, dim=3)
+        avg_strip = (feats * attn).sum(dim=3)
+
+        fusion_in = torch.cat([max_strip, avg_strip], dim=1).unsqueeze(-1)
+        gate = self.mix_gate(fusion_in).squeeze(-1)
+
+        fused = gate * max_strip + (1.0 - gate) * avg_strip
+        return fused.permute(0, 2, 1)
+
+
+class VerticalGlyphBoundaryFlowGate(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 4, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=5, padding=2, groups=hidden, bias=False),
+            nn.Conv1d(hidden, hidden, kernel_size=13, padding=6, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.step_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=False),
+            nn.Sigmoid(),
+        )
+        self.row_conf = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (0, 1))
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row, det_delta], dim=1))
+
+        step = self.step_head(row_ctx).squeeze(1)
+        step = step - step.mean(dim=1, keepdim=True)
+
+        max_shift = 2.0 / max(w - 1, 1)
+        dx = torch.cumsum(step, dim=1)
+        dx = dx / dx.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
+        dx = dx * (1.25 * max_shift)
+
+        feat_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        conf = self.row_conf(row_ctx).unsqueeze(-1)
+
+        yy = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype).view(1, h, 1).expand(b, h, w)
+        xx = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype).view(1, 1, w).expand(b, h, w)
+        grid_x = (xx + dx.unsqueeze(-1)).clamp(-1.0, 1.0)
+        grid = torch.stack([grid_x, yy], dim=-1)
+
+        aligned = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+
+        det_conf = (0.7 * det_row + 0.3 * (1.0 - det_delta)).unsqueeze(-1).expand(b, 1, h, w)
+        conf_map = (conf.expand(b, 1, h, w) * det_conf).clamp(0.0, 1.0)
+
+        fused = x + conf_map * ((aligned * (1.0 + feat_gate)) - x)
+        out = self.out_proj(torch.cat([fused, conf_map], dim=1))
+        return self.relu(out + identity)
+
+
+class VerticalCrossScaleGatedFusion(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 16)
+
+        self.fine_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.coarse_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+
+        self.row_gate = nn.Sequential(
+            nn.Conv1d(channels * 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.spatial_gate = nn.Sequential(
+            nn.Conv2d(channels * 2, hidden, kernel_size=1, bias=False),
+            nn.BatchNorm2d(hidden),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, kernel_size=(7, 1), padding=(3, 0), bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, fine, coarse):
+        fine_p = self.fine_proj(fine)
+        coarse_p = self.coarse_proj(coarse)
+
+        fine_row = fine_p.mean(dim=3)
+        coarse_row = coarse_p.mean(dim=3)
+        row_alpha = self.row_gate(torch.cat([fine_row, coarse_row], dim=1)).unsqueeze(-1)
+
+        spatial_alpha = self.spatial_gate(torch.cat([fine_p, coarse_p], dim=1))
+        alpha = row_alpha * spatial_alpha
+
+        fused = fine_p + alpha * coarse_p
+        return self.out(fused)
+
+
+class VerticalDynamicKernelAttention(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 16)
+
+        self.pre = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+        )
+
+        self.k3 = nn.Conv2d(channels, channels, kernel_size=(3, 1), padding=(1, 0), groups=channels, bias=False)
+        self.k7 = nn.Conv2d(channels, channels, kernel_size=(7, 1), padding=(3, 0), groups=channels, bias=False)
+        self.k15 = nn.Conv2d(channels, channels, kernel_size=(15, 1), padding=(7, 0), groups=channels, bias=False)
+
+        self.row_router = nn.Sequential(
+            nn.Conv1d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 3, kernel_size=1, bias=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        identity = x
+        x0 = self.pre(x)
+
+        row_ctx = x0.mean(dim=3)
+
+        kernel_logits = self.row_router(row_ctx)
+        kernel_alpha = torch.softmax(kernel_logits, dim=1).unsqueeze(2).unsqueeze(-1)
+
+        y3 = self.k3(x0)
+        y7 = self.k7(x0)
+        y15 = self.k15(x0)
+        mixed = kernel_alpha[:, 0] * y3 + kernel_alpha[:, 1] * y7 + kernel_alpha[:, 2] * y15
+
+        gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        mixed = mixed * (1.0 + gate)
+
+        out = self.out(mixed)
+        return self.relu(out + identity)
+
+
+class VerticalColumnAttentionBridge(nn.Module):
+    def __init__(self, channels, heads=4):
+        super().__init__()
+        self.heads = heads
+        assert channels % heads == 0
+        head_dim = channels // heads
+        self.scale = head_dim ** -0.5
+
+        self.norm = nn.BatchNorm2d(channels)
+        self.q_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.k_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.v_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+
+        self.det_gate = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, heads, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        x0 = self.norm(x)
+        q = self.q_proj(x0).permute(0, 2, 3, 1).reshape(b * h, w, self.heads, c // self.heads).transpose(1, 2)
+        k = self.k_proj(x0).permute(0, 2, 3, 1).reshape(b * h, w, self.heads, c // self.heads).transpose(1, 2)
+        v = self.v_proj(x0).permute(0, 2, 3, 1).reshape(b * h, w, self.heads, c // self.heads).transpose(1, 2)
+
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = torch.softmax(attn, dim=-1)
+        mixed = torch.matmul(attn, v)
+
+        mixed = mixed.transpose(1, 2).reshape(b, h, w, c).permute(0, 3, 1, 2)
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        gate = self.det_gate(torch.cat([x0, det_prob], dim=1)).view(b, self.heads, h, w)
+        gate = gate.permute(0, 2, 3, 1).reshape(b, h, w, self.heads, 1)
+        mixed_heads = mixed.permute(0, 2, 3, 1).reshape(b, h, w, self.heads, c // self.heads)
+        mixed = (mixed_heads * gate).reshape(b, h, w, c).permute(0, 3, 1, 2)
+
+        out = self.out_proj(mixed)
+        return self.relu(out + identity)
+
+
+class VerticalSlantRectifier(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 1, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=7, padding=3, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.offset_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.gate_head = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=False),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row], dim=1))
+
+        offsets = self.offset_head(row_ctx).squeeze(1)
+        offsets = offsets - offsets.mean(dim=1, keepdim=True)
+        max_shift = 3.0 / max(w - 1, 1)
+        offsets = offsets * max_shift
+
+        gate = self.gate_head(row_ctx).unsqueeze(-1)
+        det_gate = det_row.unsqueeze(1).unsqueeze(-1)
+
+        yy = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype).view(1, h, 1).expand(b, h, w)
+        xx = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype).view(1, 1, w).expand(b, h, w)
+        grid_x = (xx + offsets.unsqueeze(-1)).clamp(-1.0, 1.0)
+        grid = torch.stack([grid_x, yy], dim=-1)
+
+        rectified = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        fused = x + det_gate * gate * (rectified - x)
+
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class DetectionConditionedVerticalTokenMixing(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.pre = nn.Sequential(
+            nn.Conv1d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.local_mix = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=5, padding=2, groups=channels, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(channels, channels, kernel_size=11, padding=5, groups=channels, bias=False),
+        )
+
+        self.anchor_proj = nn.Sequential(
+            nn.Conv1d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.mix_gate = nn.Sequential(
+            nn.Conv1d(channels * 2 + 1, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, seq, det_logits):
+        b, h, c = seq.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        det_row = det_prob.mean(dim=3)
+        if det_row.shape[-1] != h:
+            det_row = F.interpolate(det_row.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+
+        x = seq.transpose(1, 2)
+        x_in = self.pre(torch.cat([x, det_row.unsqueeze(1)], dim=1))
+
+        local = self.local_mix(x_in)
+
+        row_weights = torch.softmax(det_row, dim=1).unsqueeze(1)
+        anchor = (x_in * row_weights).sum(dim=2, keepdim=True)
+        anchor = anchor * (1.0 + self.anchor_proj(anchor))
+
+        anchor_expanded = anchor.expand(-1, -1, h)
+        gate = self.mix_gate(torch.cat([x_in, local, det_row.unsqueeze(1)], dim=1))
+
+        mixed = x + gate * (local + anchor_expanded - x_in)
+        out = self.out(mixed)
+        return out.transpose(1, 2)
+
+
+class VerticalDetectionGuidedSequenceRouter(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.pre = nn.Sequential(
+            nn.Conv1d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.branch_k3 = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+        )
+        self.branch_k7 = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=7, padding=3, groups=channels, bias=False),
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+        )
+        self.branch_dilated = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=9, padding=8, dilation=2, groups=channels, bias=False),
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+        )
+
+        self.router = nn.Sequential(
+            nn.Conv1d(channels + 1, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 3, kernel_size=1, bias=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(channels + 1, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, seq, det_logits):
+        b, h, c = seq.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        det_row = det_prob.mean(dim=3)
+        if det_row.shape[-1] != h:
+            det_row = F.interpolate(det_row.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+
+        x = seq.transpose(1, 2)
+        x_in = self.pre(torch.cat([x, det_row.unsqueeze(1)], dim=1))
+
+        y1 = self.branch_k3(x_in)
+        y2 = self.branch_k7(x_in)
+        y3 = self.branch_dilated(x_in)
+
+        router_in = torch.cat([x_in, det_row.unsqueeze(1)], dim=1)
+        route = torch.softmax(self.router(router_in), dim=1).unsqueeze(2)
+
+        mixed = route[:, 0] * y1 + route[:, 1] * y2 + route[:, 2] * y3
+
+        gate = self.channel_gate(router_in)
+        det_gate = det_row.unsqueeze(1)
+
+        out = x + det_gate * gate * (mixed - x_in)
+        out = self.out(out)
+        return out.transpose(1, 2)
+
+
+class VerticalGlyphContrastBridge(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 16)
+
+        self.row_mix = nn.Sequential(
+            nn.Conv1d(channels + 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.fg_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.bg_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.mix_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        p = det_prob.clamp(1e-4, 1.0 - 1e-4)
+
+        fg_proto = (x * p).sum(dim=3) / p.sum(dim=3).clamp_min(1e-4)
+        bg_weights = 1.0 - p
+        bg_proto = (x * bg_weights).sum(dim=3) / bg_weights.sum(dim=3).clamp_min(1e-4)
+
+        det_row = p.mean(dim=3)
+        contrast_strength = torch.mean(torch.abs(fg_proto - bg_proto), dim=1, keepdim=True)
+        row_ctx = self.row_mix(torch.cat([fg_proto - bg_proto, det_row, contrast_strength], dim=1))
+
+        fg_gain = self.fg_gate(row_ctx).unsqueeze(-1)
+        bg_gain = self.bg_gate(row_ctx).unsqueeze(-1)
+        mix = self.mix_gate(row_ctx).unsqueeze(-1)
+
+        contrast = fg_gain * fg_proto.unsqueeze(-1) - bg_gain * bg_proto.unsqueeze(-1)
+        fused = x + mix * det_row.unsqueeze(1).unsqueeze(-1) * contrast
+
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class VerticalScriptPrototypeAttention(nn.Module):
+    def __init__(self, channels, num_prototypes=8):
+        super().__init__()
+        self.num_prototypes = num_prototypes
+        hidden = max(channels // 2, 24)
+
+        self.in_proj = nn.Sequential(
+            nn.Conv1d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.prototype_bank = nn.Parameter(torch.randn(num_prototypes, channels) * 0.02)
+
+        self.query_proj = nn.Conv1d(channels, channels, kernel_size=1, bias=False)
+        self.key_proj = nn.Linear(channels, channels, bias=False)
+        self.value_proj = nn.Linear(channels, channels, bias=False)
+
+        self.row_refine = nn.Sequential(
+            nn.Conv1d(channels + 1, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=7, padding=3, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        det_row = det_prob.mean(dim=3)
+        feat_row = x.mean(dim=3)
+
+        row_tokens = self.in_proj(torch.cat([feat_row, det_row], dim=1))
+        q = self.query_proj(row_tokens).transpose(1, 2)
+
+        proto_k = self.key_proj(self.prototype_bank).unsqueeze(0).expand(b, -1, -1)
+        proto_v = self.value_proj(self.prototype_bank).unsqueeze(0).expand(b, -1, -1)
+
+        scale = q.shape[-1] ** -0.5
+        attn = torch.matmul(q, proto_k.transpose(1, 2)) * scale
+
+        det_bias = det_row.transpose(1, 2)
+        attn = attn * (0.5 + det_bias)
+
+        assign = torch.softmax(attn, dim=-1)
+        proto_ctx = torch.matmul(assign, proto_v).transpose(1, 2)
+
+        gate = self.row_refine(torch.cat([proto_ctx, det_row], dim=1)).unsqueeze(-1)
+        det_gate = det_row.unsqueeze(1).unsqueeze(-1)
+
+        proto_map = proto_ctx.unsqueeze(-1).expand(-1, -1, -1, w)
+        fused = x + gate * det_gate * (proto_map - x)
+
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class VerticalBidirectionalRunLengthAttention(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.local_mix = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden + 3, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.row_gain = nn.Sequential(
+            nn.Conv1d(hidden + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+
+        forward_run = torch.cumsum(det_row, dim=2)
+        backward_run = torch.flip(torch.cumsum(torch.flip(det_row, dims=[2]), dim=2), dims=[2])
+
+        forward_run = forward_run / forward_run.amax(dim=2, keepdim=True).clamp_min(1.0)
+        backward_run = backward_run / backward_run.amax(dim=2, keepdim=True).clamp_min(1.0)
+
+        row_stats = torch.cat([det_row, forward_run, backward_run], dim=1)
+        row_ctx = self.local_mix(torch.cat([feat_row, row_stats], dim=1))
+        gate_in = torch.cat([row_ctx, row_stats], dim=1)
+
+        ch_gate = self.channel_gate(gate_in).unsqueeze(-1)
+        row_gain = self.row_gain(gate_in).unsqueeze(-1)
+
+        continuity = (0.5 * (forward_run + backward_run) * (1.0 - det_delta)).unsqueeze(1).unsqueeze(-1)
+        continuity = continuity.clamp(0.0, 1.0)
+
+        row_prior = feat_row.unsqueeze(-1).expand(-1, -1, -1, w)
+        fused = x + row_gain * continuity * ch_gate * (row_prior - x)
+
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class VerticalInkPriorAttention(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=11, padding=5, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.ink_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = x.mean(dim=3)
+        energy = torch.mean(torch.abs(x), dim=1, keepdim=True).mean(dim=3)
+        vgrad = torch.mean(torch.abs(x[:, :, 1:] - x[:, :, :-1]), dim=1, keepdim=True).mean(dim=3)
+        vgrad = F.pad(vgrad, (1, 0))
+        det_row = det_prob.mean(dim=3)
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, energy, vgrad, det_row], dim=1))
+
+        ch_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        ink_gate = self.ink_gate(row_ctx).unsqueeze(-1)
+
+        ink_prior = (0.45 * det_row + 0.35 * energy + 0.20 * vgrad).clamp(0.0, 1.0).unsqueeze(1).unsqueeze(-1)
+        row_proto = feat_row.unsqueeze(-1).expand(-1, -1, -1, w)
+
+        fused = x + ink_gate * ink_prior * ch_gate * (row_proto - x)
+        out = self.out_proj(torch.cat([fused, ink_prior.expand(-1, 1, h, w)], dim=1))
+        return self.relu(out + identity)
+
+
+class VerticalGlyphEnergyBridge(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 4, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.energy_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+
+        energy = x.abs().mean(dim=1, keepdim=True).mean(dim=3)
+        vgrad = torch.mean(torch.abs(x[:, :, 1:] - x[:, :, :-1]), dim=1, keepdim=True).mean(dim=3)
+        vgrad = F.pad(vgrad, (1, 0))
+
+        width_focus = det_prob.amax(dim=3) - det_prob.mean(dim=3)
+        width_focus = width_focus.clamp(0.0, 1.0)
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row, energy, vgrad, width_focus], dim=1))
+        ch_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        energy_gate = self.energy_gate(row_ctx).unsqueeze(-1)
+
+        row_proto = feat_row.unsqueeze(-1).expand(-1, -1, -1, w)
+        glyph_energy = (0.40 * det_row + 0.25 * energy + 0.20 * vgrad + 0.15 * width_focus).clamp(0.0, 1.0)
+        glyph_energy_map = glyph_energy.unsqueeze(1).unsqueeze(-1)
+
+        fused = x + energy_gate * glyph_energy_map * ch_gate * (row_proto - x)
+        out = self.out_proj(torch.cat([fused, glyph_energy_map.expand(-1, 1, h, w)], dim=1))
+        return self.relu(out + identity)
+
+
+class VerticalBoundaryAwareTripletAttention(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 16)
+
+        self.hc_branch = nn.Sequential(
+            nn.Conv2d(2, 1, kernel_size=(7, 1), padding=(3, 0), bias=False),
+            nn.Sigmoid(),
+        )
+        self.wc_branch = nn.Sequential(
+            nn.Conv2d(2, 1, kernel_size=(7, 1), padding=(3, 0), bias=False),
+            nn.Sigmoid(),
+        )
+        self.hw_branch = nn.Sequential(
+            nn.Conv2d(2, hidden, kernel_size=1, bias=False),
+            nn.BatchNorm2d(hidden),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, kernel_size=(7, 7), padding=3, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.boundary_gate = nn.Sequential(
+            nn.Conv1d(channels + 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def _pool_compress(self, x):
+        max_map = torch.max(x, dim=1, keepdim=True)[0]
+        avg_map = torch.mean(x, dim=1, keepdim=True)
+        return torch.cat([max_map, avg_map], dim=1)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        x_hc = x.permute(0, 3, 1, 2).reshape(b * w, c, h, 1)
+        a_hc = self.hc_branch(self._pool_compress(x_hc))
+        a_hc = a_hc.reshape(b, w, h, 1).permute(0, 3, 2, 1)
+
+        x_wc = x.permute(0, 2, 1, 3).reshape(b * h, c, w, 1)
+        a_wc = self.wc_branch(self._pool_compress(x_wc))
+        a_wc = a_wc.reshape(b, h, w, 1).permute(0, 3, 1, 2)
+
+        a_hw = self.hw_branch(self._pool_compress(x))
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        det_row = det_prob.mean(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+        feat_row = x.mean(dim=3)
+
+        row_gate = self.boundary_gate(torch.cat([feat_row, det_row, det_delta], dim=1)).unsqueeze(-1)
+        boundary_strength = (0.5 * det_row + 0.5 * det_delta).clamp(0.0, 1.0).unsqueeze(1).unsqueeze(-1)
+
+        attn = (a_hc + a_wc + a_hw) / 3.0
+        enhanced = x * (1.0 + attn)
+        fused = x + row_gate * boundary_strength * (enhanced - x)
+
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class VerticalWidthPrototypeRouter(nn.Module):
+    def __init__(self, channels, num_prototypes=4):
+        super().__init__()
+        self.num_prototypes = num_prototypes
+        hidden = max(channels // 2, 16)
+
+        self.pre = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+        )
+
+        self.query_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.proto_logits = nn.Conv2d(channels, num_prototypes, kernel_size=1, bias=True)
+
+        self.row_refine = nn.Sequential(
+            nn.Conv1d(channels + 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=7, padding=3, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.row_gain = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        x0 = self.pre(x)
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        q = self.query_proj(x0).permute(0, 2, 3, 1)
+
+        assign_logits = self.proto_logits(x0) + 1.5 * (det_prob - 0.5)
+        assign = torch.softmax(assign_logits, dim=1)
+
+        proto_weights = assign * (0.25 + 0.75 * det_prob)
+        denom = proto_weights.sum(dim=3, keepdim=True).clamp_min(1e-4)
+        prototypes = torch.einsum("bphw,bchw->bphc", proto_weights, x0) / denom.squeeze(-1).unsqueeze(-1)
+
+        attn = torch.einsum("bhwc,bphc->bhwp", q, prototypes) * (c ** -0.5)
+        attn = torch.softmax(attn, dim=-1)
+
+        mixed = torch.einsum("bhwp,bphc->bhwc", attn, prototypes).permute(0, 3, 1, 2)
+
+        det_row = det_prob.mean(dim=3)
+        assign_entropy = -(assign.clamp_min(1e-6) * torch.log(assign.clamp_min(1e-6))).sum(dim=1)
+        max_entropy = torch.log(torch.tensor(float(self.num_prototypes), device=x.device, dtype=x.dtype)).clamp_min(1e-6)
+        assign_conf = 1.0 - assign_entropy / max_entropy
+        row_conf = assign_conf.mean(dim=2, keepdim=False).unsqueeze(1)
+
+        feat_row = x0.mean(dim=3)
+        row_ctx = self.row_refine(torch.cat([feat_row, det_row, row_conf], dim=1))
+        ch_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        row_gain = self.row_gain(row_ctx).unsqueeze(-1)
+
+        fused = x + row_gain * det_row.unsqueeze(1).unsqueeze(-1) * ch_gate * (mixed - x0)
+        out = self.out_proj(fused)
+        return self.relu(out + identity)
+
+
+class VerticalLineDescriptorSTN(nn.Module):
+    """
+    Elegant single mutation:
+    a lightweight detection-conditioned horizontal STN that predicts a small
+    per-row x-offset field and rectifies slanted/curved vertical text before
+    strip pooling. Height remains the sequence axis.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 4, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=11, padding=5, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.offset_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=False),
+            nn.Sigmoid(),
+        )
+
+        self.conf_head = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        det_peak = det_prob.amax(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+        energy = x.abs().mean(dim=1).mean(dim=2, keepdim=False).unsqueeze(1)
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row, det_peak, det_delta, energy], dim=1))
+
+        raw_offsets = self.offset_head(row_ctx).squeeze(1)
+        raw_offsets = raw_offsets - raw_offsets.mean(dim=1, keepdim=True)
+
+        smooth_offsets = F.avg_pool1d(raw_offsets.unsqueeze(1), kernel_size=5, stride=1, padding=2).squeeze(1)
+        max_shift = 4.0 / max(w - 1, 1)
+        offsets = smooth_offsets * max_shift
+
+        feat_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        row_conf = self.conf_head(row_ctx).unsqueeze(-1)
+
+        warp_strength = (0.55 * det_row + 0.30 * det_peak + 0.15 * (1.0 - det_delta)).clamp(0.0, 1.0)
+        warp_strength = (warp_strength.unsqueeze(1).unsqueeze(-1) * row_conf).clamp(0.0, 1.0)
+
+        yy = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype).view(1, h, 1).expand(b, h, w)
+        xx = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype).view(1, 1, w).expand(b, h, w)
+        grid_x = (xx + offsets.unsqueeze(-1)).clamp(-1.0, 1.0)
+        grid = torch.stack([grid_x, yy], dim=-1)
+
+        rectified = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        fused = x + warp_strength * ((rectified * (1.0 + feat_gate)) - x)
+
+        out = self.out_proj(torch.cat([fused, warp_strength.expand(-1, 1, h, w)], dim=1))
+        return self.relu(out + identity)
+
+
+class VerticalBoundaryConsensusRefiner(nn.Module):
+    """
+    Single architectural mutation:
+    a lightweight detector-recognizer bridge that predicts a vertical boundary
+    consensus map from both detection and recognition features, then sharpens
+    line interiors while preserving top-bottom character transition boundaries.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels * 2 + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.boundary_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.mix_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, rec_feat, det_logits):
+        identity = rec_feat
+        b, c, h, w = rec_feat.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = rec_feat.mean(dim=3)
+        feat_delta = torch.mean(torch.abs(rec_feat[:, :, 1:] - rec_feat[:, :, :-1]), dim=3)
+        feat_delta = F.pad(feat_delta, (1, 0))
+
+        det_row = det_prob.mean(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+        det_peak = det_prob.amax(dim=3)
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, feat_delta, det_row, det_delta, det_peak], dim=1))
+
+        boundary = self.boundary_head(row_ctx)
+        ch_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        mix = self.mix_gate(row_ctx).unsqueeze(-1)
+
+        interior = (1.0 - boundary).clamp(0.0, 1.0)
+        consensus = (0.55 * interior + 0.30 * det_row + 0.15 * det_peak).clamp(0.0, 1.0)
+        consensus_map = consensus.unsqueeze(1).unsqueeze(-1).expand(b, 1, h, w)
+
+        row_proto = feat_row.unsqueeze(-1).expand(-1, -1, -1, w)
+        sharpened = rec_feat + ch_gate * consensus_map * (row_proto - rec_feat)
+
+        out = self.out_proj(torch.cat([mix * sharpened + (1.0 - mix) * rec_feat, consensus_map], dim=1))
+        return self.relu(out + identity)
+
+
+class VerticalTransitionAwareCTCRefiner(nn.Module):
+    """
+    Elegant mutation:
+    a lightweight post-strip sequence refiner that explicitly models top-bottom
+    transition boundaries from both sequence dynamics and detector priors.
+    It sharpens character transition zones for CTC without changing the height
+    axis convention.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.pre = nn.Sequential(
+            nn.Conv1d(channels + 3, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.context = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=5, padding=2, groups=channels, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(channels, channels, kernel_size=11, padding=5, groups=channels, bias=False),
+        )
+
+        self.boundary_encoder = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.transition_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.blank_suppress = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, seq, det_logits):
+        b, h, c = seq.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        det_row = det_prob.mean(dim=3)
+        if det_row.shape[-1] != h:
+            det_row = F.interpolate(det_row.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+
+        x = seq.transpose(1, 2)
+
+        seq_delta = torch.mean(torch.abs(seq[:, 1:] - seq[:, :-1]), dim=2, keepdim=False)
+        seq_delta = F.pad(seq_delta, (1, 0)).unsqueeze(1)
+
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+
+        x_in = self.pre(torch.cat([x, det_row.unsqueeze(1), det_delta, seq_delta], dim=1))
+        local_ctx = self.context(x_in)
+
+        boundary_ctx = self.boundary_encoder(torch.cat([local_ctx, det_row.unsqueeze(1), det_delta, seq_delta], dim=1))
+        transition = self.transition_gate(boundary_ctx)
+        ch_gate = self.channel_gate(boundary_ctx)
+        suppress = self.blank_suppress(boundary_ctx)
+
+        row_weights = torch.softmax((det_row + det_delta + seq_delta.squeeze(1)).clamp_min(0.0), dim=1).unsqueeze(1)
+        anchor = (x_in * row_weights).sum(dim=2, keepdim=True).expand(-1, -1, h)
+
+        refined = x + transition * ch_gate * (local_ctx + 0.5 * anchor - x_in)
+        refined = refined * (1.0 + 0.1 * suppress * transition)
+
+        out = self.out(refined)
+        return out.transpose(1, 2)
+
+
+class VerticalDetectionAwareStripTokenRefiner(nn.Module):
+    """
+    Single new architectural mutation:
+    refines the vertically pooled strip tokens before sequence decoding by
+    re-injecting width-distribution evidence from detection. This preserves the
+    height axis as sequence time while helping distinguish connected glyph runs
+    from background/noise via per-row width moments.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.pre = nn.Sequential(
+            nn.Conv1d(channels + 4, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.context = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=5, padding=2, groups=channels, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(channels, channels, kernel_size=13, padding=6, groups=channels, bias=False),
+        )
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 4, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.mix_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.transition_gate = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, seq, det_logits):
+        b, h, c = seq.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        det_row = det_prob.mean(dim=3)
+        det_peak = det_prob.amax(dim=3)
+        det_mass = det_prob.sum(dim=3)
+        width_norm = float(det_prob.shape[-1]) if det_prob.shape[-1] > 0 else 1.0
+        det_mass = det_mass / width_norm
+
+        grid_x = torch.linspace(-1.0, 1.0, det_prob.shape[-1], device=det_prob.device, dtype=det_prob.dtype).view(1, 1, -1)
+        det_center = (det_prob.squeeze(1) * grid_x).sum(dim=2) / det_prob.squeeze(1).sum(dim=2).clamp_min(1e-4)
+        det_var = ((grid_x - det_center.unsqueeze(-1)) ** 2 * det_prob.squeeze(1)).sum(dim=2) / det_prob.squeeze(1).sum(dim=2).clamp_min(1e-4)
+
+        if det_row.shape[-1] != h:
+            det_row = F.interpolate(det_row.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+            det_peak = F.interpolate(det_peak.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+            det_mass = F.interpolate(det_mass.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+            det_var = F.interpolate(det_var.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+
+        seq_delta = torch.mean(torch.abs(seq[:, 1:] - seq[:, :-1]), dim=2)
+        seq_delta = F.pad(seq_delta, (1, 0))
+
+        x = seq.transpose(1, 2)
+        stats = torch.stack([det_row, det_peak, det_mass, det_var], dim=1)
+        x_in = self.pre(torch.cat([x, stats], dim=1))
+        local = self.context(x_in)
+
+        row_ctx = self.row_encoder(torch.cat([local, stats], dim=1))
+        ch_gate = self.channel_gate(row_ctx)
+        mix = self.mix_gate(row_ctx)
+        transition = self.transition_gate(row_ctx)
+
+        importance = (0.40 * det_row + 0.25 * det_peak + 0.20 * det_mass + 0.15 * (1.0 - det_var)).clamp(0.0, 1.0)
+        transition_prior = (0.6 * seq_delta + 0.4 * F.pad(torch.abs(det_row[:, 1:] - det_row[:, :-1]), (1, 0))).clamp(0.0, 1.0)
+
+        anchor_w = torch.softmax((importance + transition_prior).clamp_min(0.0), dim=1).unsqueeze(1)
+        anchor = (x_in * anchor_w).sum(dim=2, keepdim=True).expand(-1, -1, h)
+
+        refined = x + mix * ch_gate * (local + 0.35 * anchor - x_in)
+        refined = refined * (1.0 + 0.1 * transition * transition_prior.unsqueeze(1))
+
+        out = self.out(refined)
+        return out.transpose(1, 2)
+
+
+class VerticalBoundaryAlignedStripPooling(nn.Module):
+    """
+    New architectural mutation:
+    detection-guided width alignment before vertical strip pooling.
+    For each row, estimate the lateral text center and softly re-center features
+    horizontally, then fuse center-aligned and original pooled descriptors.
+    This preserves height as the sequence axis while reducing width drift from
+    slanted/curved/noisy vertical archive lines.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 4, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=9, padding=4, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.shift_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.conf_head = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.width_attn = nn.Sequential(
+            nn.Conv2d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, kernel_size=1, bias=True),
+        )
+
+        self.fuse = nn.Sequential(
+            nn.Conv1d(channels * 2 + 3, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(channels, channels, kernel_size=1, bias=True),
+        )
+
+    def _pool(self, feats):
+        max_strip = feats.amax(dim=3)
+        attn = torch.softmax(self.width_attn(feats), dim=3)
+        avg_strip = (feats * attn).sum(dim=3)
+        return 0.5 * (max_strip + avg_strip)
+
+    def forward(self, feats, det_logits):
+        b, c, h, w = feats.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        if det_prob.shape[-2:] != (h, w):
+            det_prob = F.interpolate(det_prob, size=(h, w), mode="bilinear", align_corners=False)
+
+        feat_row = feats.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        det_peak = det_prob.amax(dim=3)
+
+        x_coords = torch.linspace(-1.0, 1.0, w, device=feats.device, dtype=feats.dtype).view(1, 1, w)
+        det_mass = det_prob.squeeze(1).sum(dim=2).clamp_min(1e-4)
+        det_center = (det_prob.squeeze(1) * x_coords).sum(dim=2) / det_mass
+        det_var = ((x_coords - det_center.unsqueeze(-1)) ** 2 * det_prob.squeeze(1)).sum(dim=2) / det_mass
+        det_focus = (1.0 - det_var).clamp(0.0, 1.0).unsqueeze(1)
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row, det_peak, det_center.unsqueeze(1), det_focus], dim=1))
+
+        learned_shift = self.shift_head(row_ctx).squeeze(1)
+        learned_shift = learned_shift - learned_shift.mean(dim=1, keepdim=True)
+
+        center_prior = -det_center
+        shift = 0.75 * center_prior + 0.25 * learned_shift
+        shift = F.avg_pool1d(shift.unsqueeze(1), kernel_size=5, stride=1, padding=2).squeeze(1)
+
+        max_shift = 4.0 / max(w - 1, 1)
+        shift = shift.clamp(-1.0, 1.0) * max_shift
+
+        conf = self.conf_head(row_ctx).squeeze(1)
+        align_strength = (0.55 * det_row.squeeze(1) + 0.30 * det_peak.squeeze(1) + 0.15 * det_focus.squeeze(1)) * conf
+        align_strength = align_strength.clamp(0.0, 1.0)
+
+        yy = torch.linspace(-1.0, 1.0, h, device=feats.device, dtype=feats.dtype).view(1, h, 1).expand(b, h, w)
+        xx = torch.linspace(-1.0, 1.0, w, device=feats.device, dtype=feats.dtype).view(1, 1, w).expand(b, h, w)
+        grid_x = (xx + shift.unsqueeze(-1)).clamp(-1.0, 1.0)
+        grid = torch.stack([grid_x, yy], dim=-1)
+
+        aligned = F.grid_sample(feats, grid, mode="bilinear", padding_mode="border", align_corners=True)
+        strength_map = align_strength.unsqueeze(1).unsqueeze(-1)
+        mixed_feats = feats + strength_map * (aligned - feats)
+
+        pooled_orig = self._pool(feats)
+        pooled_aligned = self._pool(mixed_feats)
+
+        fused = self.fuse(
+            torch.cat(
+                [
+                    pooled_orig,
+                    pooled_aligned,
+                    det_row,
+                    det_peak,
+                    align_strength.unsqueeze(1),
+                ],
+                dim=1,
+            )
+        )
+        return fused.permute(0, 2, 1)
+
+
+class VerticalReadingOrderMemory(nn.Module):
+    """
+    Single architectural mutation:
+    a lightweight detector-guided vertical memory cell inserted right before the
+    GRU. It builds a directional top-to-bottom / bottom-to-top recurrent prior
+    over strip tokens using only cheap 1D recurrences, encouraging stable
+    reading-order continuity for connected vertical Mongolian glyph chains.
+    Height remains the sequence axis.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 24)
+
+        self.in_proj = nn.Sequential(
+            nn.Conv1d(channels + 3, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.forward_gate = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.backward_gate = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.update_gate = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+
+        self.mix_gate = nn.Sequential(
+            nn.Conv1d(channels + 3, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+        self.out = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+    def _scan(self, x, gate, reverse=False):
+        if reverse:
+            x = torch.flip(x, dims=[2])
+            gate = torch.flip(gate, dims=[2])
+
+        b, c, h = x.shape
+        state = torch.zeros(b, c, device=x.device, dtype=x.dtype)
+        outs = []
+        for i in range(h):
+            xi = x[:, :, i]
+            gi = gate[:, :, i]
+            state = gi * state + (1.0 - gi) * xi
+            outs.append(state.unsqueeze(2))
+        out = torch.cat(outs, dim=2)
+
+        if reverse:
+            out = torch.flip(out, dims=[2])
+        return out
+
+    def forward(self, seq, det_logits):
+        b, h, c = seq.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        det_row = det_prob.mean(dim=3)
+        if det_row.shape[-1] != h:
+            det_row = F.interpolate(det_row.unsqueeze(1), size=h, mode="linear", align_corners=False).squeeze(1)
+
+        det_delta = torch.abs(det_row[:, 1:] - det_row[:, :-1])
+        det_delta = F.pad(det_delta, (1, 0))
+        det_smooth = F.avg_pool1d(det_row.unsqueeze(1), kernel_size=5, stride=1, padding=2).squeeze(1)
+
+        x = seq.transpose(1, 2)
+        stats = torch.stack([det_row, det_delta, det_smooth], dim=1)
+
+        x_in = self.in_proj(torch.cat([x, stats], dim=1))
+        f_gate = self.forward_gate(torch.cat([x_in, stats], dim=1))
+        b_gate = self.backward_gate(torch.cat([x_in, stats], dim=1))
+
+        f_mem = self._scan(x_in, f_gate, reverse=False)
+        b_mem = self._scan(x_in, b_gate, reverse=True)
+
+        update = self.update_gate(torch.cat([0.5 * (f_mem + b_mem), stats], dim=1))
+        mix = self.mix_gate(torch.cat([x_in, stats], dim=1))
+
+        refined = x + mix * (0.5 * (f_mem + b_mem) + 0.2 * update - x_in)
+        out = self.out(refined)
+        return out.transpose(1, 2)
+
+
+class SimpleFPNTextDetector(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        c1, c2, c3 = 32, 64, 128
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, c1, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            AsymConvBlock(c1, c1),
+        )
+        self.stage2 = nn.Sequential(
+            nn.MaxPool2d(2, 2),
+            AsymConvBlock(c1, c2),
+            AsymConvBlock(c2, c2),
+        )
+        self.stage3 = nn.Sequential(
+            nn.MaxPool2d(2, 2),
+            AsymConvBlock(c2, c3),
+            AsymConvBlock(c3, c3),
+        )
+
+        self.lat2 = nn.Conv2d(c2, 64, kernel_size=1, bias=False)
+        self.lat3 = nn.Conv2d(c3, 64, kernel_size=1, bias=False)
+        self.out3 = AsymConvBlock(64, 64)
+        self.cross_scale_fuse = VerticalCrossScaleGatedFusion(64)
+        self.out2 = AsymConvBlock(64, 64)
+
+        self.det_head = nn.Sequential(
+            AsymConvBlock(64, 64),
+            nn.Conv2d(64, 1, kernel_size=1),
+        )
+
+        self.rec_refine = nn.Sequential(
+            AsymConvBlock(64, 64),
+            AsymConvBlock(64, 64),
+        )
+        self.dynamic_vertical_context = VerticalDynamicKernelAttention(64)
+        self.boundary_flow_gate = VerticalGlyphBoundaryFlowGate(64)
+        self.slant_rectifier = VerticalSlantRectifier(64)
+        self.column_attention_bridge = VerticalColumnAttentionBridge(64, heads=4)
+        self.glyph_contrast_bridge = VerticalGlyphContrastBridge(64)
+        self.prototype_attention = VerticalScriptPrototypeAttention(64, num_prototypes=8)
+        self.run_length_attention = VerticalBidirectionalRunLengthAttention(64)
+        self.ink_prior_attention = VerticalInkPriorAttention(64)
+        self.glyph_energy_bridge = VerticalGlyphEnergyBridge(64)
+        self.boundary_triplet_attention = VerticalBoundaryAwareTripletAttention(64)
+        self.width_prototype_router = VerticalWidthPrototypeRouter(64, num_prototypes=4)
+        self.line_descriptor_stn = VerticalLineDescriptorSTN(64)
+        self.boundary_consensus_refiner = VerticalBoundaryConsensusRefiner(64)
+        self.strip_pool = VerticalBoundaryAlignedStripPooling(64)
+        self.strip_token_refiner = VerticalDetectionAwareStripTokenRefiner(64)
+        self.token_mixer = DetectionConditionedVerticalTokenMixing(64)
+        self.sequence_router = VerticalDetectionGuidedSequenceRouter(64)
+        self.transition_aware_ctc_refiner = VerticalTransitionAwareCTCRefiner(64)
+        self.reading_order_memory = VerticalReadingOrderMemory(64)
+
+        self.seq_proj = nn.Linear(64, 96)
+        self.gru = nn.GRU(
+            input_size=96,
+            hidden_size=96,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.char_head = nn.Linear(192, num_classes + 1)
+
+    def forward(self, x):
+        c1 = self.stem(x)
+        c2 = self.stage2(c1)
+        c3 = self.stage3(c2)
+
+        p3 = self.out3(self.lat3(c3))
+        p3_up = F.interpolate(p3, size=c2.shape[-2:], mode="nearest")
+        p2 = self.cross_scale_fuse(self.lat2(c2), p3_up)
+        p2 = self.out2(p2)
+
+        det_logits = F.interpolate(self.det_head(p2), size=x.shape[-2:], mode="bilinear", align_corners=False)
+
+        rec_feat = self.rec_refine(p2)
+        rec_feat = self.dynamic_vertical_context(rec_feat)
+        rec_feat = self.boundary_flow_gate(rec_feat, det_logits)
+        rec_feat = self.slant_rectifier(rec_feat, det_logits)
+        rec_feat = self.column_attention_bridge(rec_feat, det_logits)
+        rec_feat = self.glyph_contrast_bridge(rec_feat, det_logits)
+        rec_feat = self.prototype_attention(rec_feat, det_logits)
+        rec_feat = self.run_length_attention(rec_feat, det_logits)
+        rec_feat = self.ink_prior_attention(rec_feat, det_logits)
+        rec_feat = self.glyph_energy_bridge(rec_feat, det_logits)
+        rec_feat = self.boundary_triplet_attention(rec_feat, det_logits)
+        rec_feat = self.width_prototype_router(rec_feat, det_logits)
+        rec_feat = self.line_descriptor_stn(rec_feat, det_logits)
+        rec_feat = self.boundary_consensus_refiner(rec_feat, det_logits)
+        seq = self.strip_pool(rec_feat, det_logits)
+        seq = self.strip_token_refiner(seq, det_logits)
+        seq = self.token_mixer(seq, det_logits)
+        seq = self.sequence_router(seq, det_logits)
+        seq = self.transition_aware_ctc_refiner(seq, det_logits)
+        seq = self.reading_order_memory(seq, det_logits)
+        seq = self.seq_proj(seq)
+        seq, _ = self.gru(seq)
+        rec_logits = self.char_head(seq)
+
+        return det_logits, rec_logits
+
+
+def ctc_targets_from_labels(labels):
+    targets = []
+    lengths = []
+    for seq in labels:
+        seq = seq[seq > 0]
+        targets.append(seq)
+        lengths.append(seq.numel())
+    if len(targets) == 0:
+        return torch.zeros(0, dtype=torch.long, device=labels.device), torch.zeros(0, dtype=torch.long, device=labels.device)
+    return torch.cat(targets, dim=0), torch.tensor(lengths, dtype=torch.long, device=labels.device)
+
+
+def detection_loss_fn(logits, targets):
+    pos = targets.sum().clamp_min(1.0)
+    neg = (1.0 - targets).sum().clamp_min(1.0)
+    pos_weight = (neg / pos).clamp(1.0, 8.0)
+    bce = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight)
+
+    prob = torch.sigmoid(logits)
+    pt = prob * targets + (1.0 - prob) * (1.0 - targets)
+    focal = ((1.0 - pt) ** 2 * F.binary_cross_entropy_with_logits(logits, targets, reduction="none")).mean()
+    return 0.5 * bce + 0.5 * focal
+
+
+def train_model():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    train_loader = make_dataloader(split="train")
+    val_loader = make_dataloader(split="val")
+
+    model = SimpleFPNTextDetector(NUM_CLASSES).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=1000)
+    ctc_loss = nn.CTCLoss(blank=0, zero_infinity=True)
+
+    start = time.time()
+    peak_vram_mb = 0.0
+
+    while time.time() - start < 300:
+        model.train()
+        for batch in train_loader:
+            if time.time() - start >= 300:
+                break
+
+            images = batch["image"].to(device)
+            det_targets = batch["heatmap"].to(device)
+            labels = batch["labels"].to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            det_logits, rec_logits = model(images)
+
+            det_loss = detection_loss_fn(det_logits, det_targets)
+
+            log_probs = F.log_softmax(rec_logits, dim=-1).permute(1, 0, 2)
+            input_lengths = torch.full(
+                size=(images.size(0),),
+                fill_value=log_probs.size(0),
+                dtype=torch.long,
+                device=device,
+            )
+            targets, target_lengths = ctc_targets_from_labels(labels)
+            rec_loss = ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+            loss = det_loss + rec_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            scheduler.step()
+
+            if device == "cuda":
+                peak_vram_mb = max(peak_vram_mb, torch.cuda.max_memory_allocated() / (1024 * 1024))
+
+    metrics = evaluate(model, val_loader, device=device)
+    print(f"val_bpb: {metrics['val_bpb']:.6f}")
+    print(f"peak_vram_mb: {peak_vram_mb:.1f}")
+
+
+if __name__ == "__main__":
+    train_model()

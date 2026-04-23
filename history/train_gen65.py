@@ -1,0 +1,297 @@
+import time
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from prepare import make_dataloader, NUM_CLASSES, evaluate
+
+
+class AsymConvBlock(nn.Module):
+    def __init__(self, in_c, out_c):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_c, out_c, kernel_size=(7, 1), padding=(3, 0), bias=False)
+        self.bn1 = nn.BatchNorm2d(out_c)
+        self.conv2 = nn.Conv2d(out_c, out_c, kernel_size=(1, 3), padding=(0, 1), bias=False)
+        self.bn2 = nn.BatchNorm2d(out_c)
+        self.relu = nn.ReLU(inplace=True)
+
+        self.skip = None
+        if in_c != out_c:
+            self.skip = nn.Sequential(
+                nn.Conv2d(in_c, out_c, kernel_size=1, bias=False),
+                nn.BatchNorm2d(out_c),
+            )
+
+    def forward(self, x):
+        identity = x if self.skip is None else self.skip(x)
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = self.relu(out + identity)
+        return out
+
+
+class HeightAwareStripPooling(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 2, 8)
+        self.width_attn = nn.Sequential(
+            nn.Conv2d(channels, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, kernel_size=1, bias=True),
+        )
+        self.mix_gate = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, feats):
+        max_strip = feats.amax(dim=3)
+        attn_logits = self.width_attn(feats)
+        attn = torch.softmax(attn_logits, dim=3)
+        avg_strip = (feats * attn).sum(dim=3)
+
+        fusion_in = torch.cat([max_strip, avg_strip], dim=1).unsqueeze(-1)
+        gate = self.mix_gate(fusion_in).squeeze(-1)
+
+        fused = gate * max_strip + (1.0 - gate) * avg_strip
+        return fused.permute(0, 2, 1)
+
+
+class VerticalGlyphBoundaryFlowGate(nn.Module):
+    """
+    Single elegant mutation:
+    a lightweight detection-aware boundary flow gate placed on the recognition
+    feature map before vertical strip pooling.
+
+    It predicts a smooth row-wise lateral flow from vertical features plus
+    detection occupancy/boundary signals, softly warps the ribbon along width,
+    and fuses the aligned evidence back with a boundary confidence gate.
+
+    This preserves height H as the sequence axis while helping connected
+    vertical Mongolian glyph chains become more column-consistent for CTC.
+    """
+    def __init__(self, channels):
+        super().__init__()
+        hidden = max(channels // 4, 24)
+
+        self.row_encoder = nn.Sequential(
+            nn.Conv1d(channels + 2, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, hidden, kernel_size=5, padding=2, groups=hidden, bias=False),
+            nn.Conv1d(hidden, hidden, kernel_size=13, padding=6, groups=hidden, bias=False),
+            nn.ReLU(inplace=True),
+        )
+
+        self.step_head = nn.Sequential(
+            nn.Conv1d(hidden, hidden, kernel_size=1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Tanh(),
+        )
+        self.channel_gate = nn.Sequential(
+            nn.Conv1d(hidden, channels, kernel_size=1, bias=False),
+            nn.Sigmoid(),
+        )
+        self.row_conf = nn.Sequential(
+            nn.Conv1d(hidden, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.out_proj = nn.Sequential(
+            nn.Conv2d(channels + 1, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, det_logits):
+        identity = x
+        b, c, h, w = x.shape
+
+        det_prob = torch.sigmoid(det_logits)
+        feat_row = x.mean(dim=3)
+        det_row = det_prob.mean(dim=3)
+        det_delta = torch.abs(det_row[:, :, 1:] - det_row[:, :, :-1])
+        det_delta = F.pad(det_delta, (0, 1))
+
+        row_ctx = self.row_encoder(torch.cat([feat_row, det_row, det_delta], dim=1))
+
+        step = self.step_head(row_ctx).squeeze(1)
+        step = step - step.mean(dim=1, keepdim=True)
+
+        max_shift = 2.0 / max(w - 1, 1)
+        dx = torch.cumsum(step, dim=1)
+        dx = dx / dx.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
+        dx = dx * (1.25 * max_shift)
+
+        feat_gate = self.channel_gate(row_ctx).unsqueeze(-1)
+        conf = self.row_conf(row_ctx).unsqueeze(-1)
+
+        yy = torch.linspace(-1.0, 1.0, h, device=x.device, dtype=x.dtype).view(1, h, 1).expand(b, h, w)
+        xx = torch.linspace(-1.0, 1.0, w, device=x.device, dtype=x.dtype).view(1, 1, w).expand(b, h, w)
+        grid_x = (xx + dx.unsqueeze(-1)).clamp(-1.0, 1.0)
+        grid = torch.stack([grid_x, yy], dim=-1)
+
+        aligned = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+
+        det_conf = (0.7 * det_row + 0.3 * (1.0 - det_delta)).unsqueeze(-1).expand(b, 1, h, w)
+        conf_map = (conf.expand(b, 1, h, w) * det_conf).clamp(0.0, 1.0)
+
+        fused = x + conf_map * ((aligned * (1.0 + feat_gate)) - x)
+        out = self.out_proj(torch.cat([fused, conf_map], dim=1))
+        return self.relu(out + identity)
+
+
+class SimpleFPNTextDetector(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        c1, c2, c3 = 32, 64, 128
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, c1, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            AsymConvBlock(c1, c1),
+        )
+        self.stage2 = nn.Sequential(
+            nn.MaxPool2d(2, 2),
+            AsymConvBlock(c1, c2),
+            AsymConvBlock(c2, c2),
+        )
+        self.stage3 = nn.Sequential(
+            nn.MaxPool2d(2, 2),
+            AsymConvBlock(c2, c3),
+            AsymConvBlock(c3, c3),
+        )
+
+        self.lat2 = nn.Conv2d(c2, 64, kernel_size=1, bias=False)
+        self.lat3 = nn.Conv2d(c3, 64, kernel_size=1, bias=False)
+        self.out2 = AsymConvBlock(64, 64)
+        self.out3 = AsymConvBlock(64, 64)
+
+        self.det_head = nn.Sequential(
+            AsymConvBlock(64, 64),
+            nn.Conv2d(64, 1, kernel_size=1),
+        )
+
+        self.rec_refine = nn.Sequential(
+            AsymConvBlock(64, 64),
+            AsymConvBlock(64, 64),
+        )
+        self.boundary_flow_gate = VerticalGlyphBoundaryFlowGate(64)
+        self.strip_pool = HeightAwareStripPooling(64)
+
+        self.seq_proj = nn.Linear(64, 96)
+        self.gru = nn.GRU(
+            input_size=96,
+            hidden_size=96,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.char_head = nn.Linear(192, num_classes + 1)
+
+    def forward(self, x):
+        c1 = self.stem(x)
+        c2 = self.stage2(c1)
+        c3 = self.stage3(c2)
+
+        p3 = self.out3(self.lat3(c3))
+        p2 = self.out2(self.lat2(c2) + F.interpolate(p3, size=c2.shape[-2:], mode="nearest"))
+
+        det_logits = F.interpolate(self.det_head(p2), size=x.shape[-2:], mode="bilinear", align_corners=False)
+
+        rec_feat = self.rec_refine(p2)
+        rec_feat = self.boundary_flow_gate(rec_feat, det_logits)
+        seq = self.strip_pool(rec_feat)
+        seq = self.seq_proj(seq)
+        seq, _ = self.gru(seq)
+        rec_logits = self.char_head(seq)
+
+        return det_logits, rec_logits
+
+
+def ctc_targets_from_labels(labels):
+    targets = []
+    lengths = []
+    for seq in labels:
+        seq = seq[seq > 0]
+        targets.append(seq)
+        lengths.append(seq.numel())
+    if len(targets) == 0:
+        return torch.zeros(0, dtype=torch.long, device=labels.device), torch.zeros(0, dtype=torch.long, device=labels.device)
+    return torch.cat(targets, dim=0), torch.tensor(lengths, dtype=torch.long, device=labels.device)
+
+
+def detection_loss_fn(logits, targets):
+    pos = targets.sum().clamp_min(1.0)
+    neg = (1.0 - targets).sum().clamp_min(1.0)
+    pos_weight = (neg / pos).clamp(1.0, 8.0)
+    bce = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pos_weight)
+
+    prob = torch.sigmoid(logits)
+    pt = prob * targets + (1.0 - prob) * (1.0 - targets)
+    focal = ((1.0 - pt) ** 2 * F.binary_cross_entropy_with_logits(logits, targets, reduction="none")).mean()
+    return 0.5 * bce + 0.5 * focal
+
+
+def train_model():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    train_loader = make_dataloader(split="train")
+    val_loader = make_dataloader(split="val")
+
+    model = SimpleFPNTextDetector(NUM_CLASSES).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=1000)
+    ctc_loss = nn.CTCLoss(blank=0, zero_infinity=True)
+
+    start = time.time()
+    step = 0
+    peak_vram_mb = 0.0
+
+    while time.time() - start < 300:
+        model.train()
+        for batch in train_loader:
+            if time.time() - start >= 300:
+                break
+
+            images = batch["image"].to(device)
+            det_targets = batch["heatmap"].to(device)
+            labels = batch["labels"].to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            det_logits, rec_logits = model(images)
+
+            det_loss = detection_loss_fn(det_logits, det_targets)
+
+            log_probs = F.log_softmax(rec_logits, dim=-1).permute(1, 0, 2)
+            input_lengths = torch.full(
+                size=(images.size(0),),
+                fill_value=log_probs.size(0),
+                dtype=torch.long,
+                device=device,
+            )
+            targets, target_lengths = ctc_targets_from_labels(labels)
+            rec_loss = ctc_loss(log_probs, targets, input_lengths, target_lengths)
+
+            loss = det_loss + rec_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            scheduler.step()
+
+            if device == "cuda":
+                peak_vram_mb = max(peak_vram_mb, torch.cuda.max_memory_allocated() / (1024 * 1024))
+
+            step += 1
+
+    metrics = evaluate(model, val_loader, device=device)
+    print(f"val_bpb: {metrics['val_bpb']:.6f}")
+    print(f"peak_vram_mb: {peak_vram_mb:.1f}")
+
+
+if __name__ == "__main__":
+    train_model()
